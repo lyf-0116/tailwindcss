@@ -107,11 +107,17 @@ export function buildDesignSystem(
     })
   })
 
-  let trackUsedVariables = new DefaultMap((raw) => {
+  // Extracting the variables of a value is cached by `extractUsedVariables`,
+  // but the USED marker has to be applied on every build: the incremental
+  // build releases candidate usage when classes are removed and re-applies it
+  // when they come back (the node cache hits by object identity, so the
+  // per-node registration side effects do not re-run). `markUsedVariable` is
+  // idempotent.
+  function trackUsedVariables(raw: string) {
     for (let variable of extractUsedVariables(raw)) {
       theme.markUsedVariable(variable)
     }
-  })
+  }
 
   function candidatesToAst(classes: string[]): AstNode[][] {
     let result: AstNode[][] = []
@@ -245,7 +251,7 @@ export function buildDesignSystem(
     },
 
     trackUsedVariables(raw: string) {
-      trackUsedVariables.get(raw)
+      trackUsedVariables(raw)
     },
 
     canonicalizeCandidates(candidates: string[], options?: CanonicalizeOptions) {

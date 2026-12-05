@@ -33,6 +33,7 @@ import { expand } from './utils/brace-expansion'
 import { escape, unescape } from './utils/escape'
 import { segment } from './utils/segment'
 import { topologicalSort } from './utils/topological-sort'
+import { extractUsedVariables } from './utils/variables'
 import { compoundsForSelectors, IS_VALID_VARIANT_NAME, substituteAtVariant } from './variants'
 import { walk, WalkAction } from './walk'
 
@@ -733,25 +734,18 @@ export async function compileAst(
     designSystem.invalidCandidates.add(candidate)
   }
 
-  // Track all valid candidates, these are the incoming `rawCandidate` that
-  // resulted in a generated AST Node. All the other `rawCandidates` are invalid
-  // and should be ignored.
-  let allValidCandidates = new Set<string>()
   let compiled = null as AstNode[] | null
-  let previousAstNodeCount = 0
-  let defaultDidChange = false
 
-  for (let candidate of inlineCandidates) {
-    if (!designSystem.invalidCandidates.has(candidate)) {
-      allValidCandidates.add(candidate)
-      defaultDidChange = true
-    }
-  }
+  // Theme variables referenced by the candidates of the previous non-incremental
+  // build. The incremental build keeps its own reference-counted ledger; this
+  // one is only used by the full-build fallback (and the reference compiler in
+  // tests that disables the incremental build).
+  let previousFallbackUsage = new Set<string>()
 
   // Avoid retaining loader callbacks, which may keep build tool state alive.
   let { from, polyfills } = opts
 
-  // Only compile, optimize and print the new utilities on each build.
+  // The incremental build reconciles the complete candidate set itself.
   let incremental = utilitiesNode
     ? createIncrementalBuild(
         ast,
@@ -763,8 +757,9 @@ export async function compileAst(
       )
     : null
 
-  // Candidates that the incremental build hasn't seen yet
-  let unseenCandidates: string[] = Array.from(allValidCandidates)
+  // Candidates declared via `@source inline(…)` are part of the stylesheet and
+  // are present on every build, even though they are not found by scanning.
+  let inlineCandidateSet = new Set(inlineCandidates)
 
   return {
     sources,
@@ -780,39 +775,14 @@ export async function compileAst(
         return compiled
       }
 
-      let didChange = defaultDidChange
-      let didAddExternalVariable = false
-      defaultDidChange = false
-
-      // Add all new candidates unless we know that they are invalid.
-      let prevSize = allValidCandidates.size
-      for (let candidate of newRawCandidates) {
-        if (!designSystem.invalidCandidates.has(candidate)) {
-          if (candidate[0] === '-' && candidate[1] === '-') {
-            let didMarkVariableAsUsed = designSystem.theme.markUsedVariable(candidate)
-            didChange ||= didMarkVariableAsUsed
-            didAddExternalVariable ||= didMarkVariableAsUsed
-          } else {
-            allValidCandidates.add(candidate)
-            if (allValidCandidates.size !== prevSize) {
-              didChange = true
-              prevSize = allValidCandidates.size
-              if (incremental) unseenCandidates.push(candidate)
-            }
-          }
-        }
-      }
-
-      // If no new candidates were added, we can return the original CSS. This
-      // currently assumes that we only add new candidates and never remove any.
-      if (!didChange) {
-        compiled ??= optimizeAst(ast, designSystem, polyfills)
-        return compiled
-      }
+      // The candidates passed to `build` are the complete set currently used
+      // in the sources (a fresh scanner result), not a delta of newly found
+      // classes. The incremental build diffs this set against its sorted table
+      // and removes candidates (and their theme-variable usage) that disappeared.
+      let candidates = Array.from(new Set([...inlineCandidateSet, ...newRawCandidates]))
 
       if (incremental) {
-        let result = incremental(unseenCandidates, didAddExternalVariable)
-        unseenCandidates = []
+        let result = incremental(candidates)
         if (result) {
           compiled = result
           return compiled
@@ -824,7 +794,7 @@ export async function compileAst(
         utilitiesNode.nodes = []
       }
 
-      let newNodes = compileCandidates(allValidCandidates, designSystem, {
+      let newNodes = compileCandidates(candidates, designSystem, {
         onInvalidCandidate,
       }).astNodes
 
@@ -838,15 +808,32 @@ export async function compileAst(
         })
       }
 
-      // If no new ast nodes were generated, then we can return the original
-      // CSS. This currently assumes that we only add new ast nodes and never
-      // remove any.
-      if (!didAddExternalVariable && previousAstNodeCount === newNodes.length) {
-        compiled ??= optimizeAst(ast, designSystem, polyfills)
-        return compiled
+      // Reconcile the USED markers of theme variables with the current
+      // candidate set on the non-incremental path too. `optimizeAst` re-marks
+      // variables used by the stylesheet it optimizes, but the USED bit itself
+      // is sticky, so release variables that no candidate references anymore.
+      let currentUsage = new Set<string>()
+      walk(newNodes, (node) => {
+        if (node.kind === 'declaration' && node.value != null && node.value.includes('var(')) {
+          for (let variable of extractUsedVariables(node.value)) {
+            currentUsage.add(variable)
+          }
+        }
+      })
+      for (let candidate of candidates) {
+        if (candidate[0] === '-' && candidate[1] === '-') {
+          currentUsage.add(candidate)
+        }
       }
-
-      previousAstNodeCount = newNodes.length
+      for (let variable of currentUsage) {
+        designSystem.theme.markUsedVariable(variable)
+      }
+      for (let variable of previousFallbackUsage) {
+        if (!currentUsage.has(variable)) {
+          designSystem.theme.unmarkUsedVariable(variable)
+        }
+      }
+      previousFallbackUsage = currentUsage
 
       utilitiesNode.nodes = newNodes
 

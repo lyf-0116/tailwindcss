@@ -17,7 +17,9 @@ let compiler: Awaited<ReturnType<typeof tailwindcss.compile>>
 
 /**
  * The list of all seen classes on the page so far. The compiler already has a
- * cache of classes but this lets us only pass new classes to `build(…)`.
+ * cache of classes; it is kept for diagnostics and reset when the compiler is
+ * recreated. Every build passes the complete class list currently in the DOM,
+ * so removed classes are dropped as well.
  */
 let classes = new Set<string>()
 
@@ -177,30 +179,28 @@ async function loadModule(): Promise<never> {
 async function build(kind: 'full' | 'incremental') {
   if (!compiler) return
 
-  // 1. Refresh the known list of classes
-  let newClasses = new Set<string>()
+  // 1. Collect the complete list of classes currently present in the document.
+  //    `build(…)` treats this as the full candidate set, so classes removed
+  //    from the DOM are removed from the generated CSS.
+  let currentClasses = new Set<string>()
 
   I.start(`Collect classes`)
 
   for (let element of document.querySelectorAll('[class]')) {
     for (let c of element.classList) {
-      if (classes.has(c)) continue
-
       classes.add(c)
-      newClasses.add(c)
+      currentClasses.add(c)
     }
   }
 
   I.end(`Collect classes`, {
-    count: newClasses.size,
+    count: currentClasses.size,
   })
-
-  if (newClasses.size === 0 && kind === 'incremental') return
 
   // 2. Compile the CSS
   I.start(`Build utilities`)
 
-  sheet.textContent = compiler.build(Array.from(newClasses))
+  sheet.textContent = compiler.build(Array.from(currentClasses))
 
   I.end(`Build utilities`)
 }

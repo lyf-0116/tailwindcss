@@ -242,6 +242,9 @@ export default async function tailwindLoader(
     // Scan for candidates if utilities are used
     if (compiler.features & Features.Utilities) {
       DEBUG && I.start('Scan for candidates')
+      // The scan returns the complete current candidate set; replace the
+      // accumulated set so removed classes are dropped on rebuild.
+      context.candidates.clear()
       for (let candidate of context.scanner.scan()) {
         context.candidates.add(candidate)
       }

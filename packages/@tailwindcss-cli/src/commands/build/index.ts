@@ -420,22 +420,17 @@ export async function handle(args: Result<ReturnType<typeof options>>) {
           }
         }
 
-        // Scan changed files only for incremental rebuilds.
+        // Incremental rebuilds reuse the compiler, but `build(…)` takes the
+        // complete current candidate set, so scan all sources again. The
+        // compiler's incremental build reconciles the set and only compiles
+        // what changed.
         else if (rebuildStrategy.kind === 'incremental') {
           DEBUG && I.start('Scan for candidates')
-          let newCandidates = scanner.scanFiles(rebuildStrategy.changedFiles)
+          let candidates = scanner.scan()
           DEBUG && I.end('Scan for candidates')
 
-          // No new candidates found which means we don't need to write to
-          // disk, and can return early.
-          if (newCandidates.length <= 0) {
-            let end = process.hrtime.bigint()
-            if (!args['--silent']) eprintln(`Done in ${formatDuration(end - start)}`)
-            return
-          }
-
           DEBUG && I.start('Build CSS')
-          compiledCss = compiler.build(newCandidates)
+          compiledCss = compiler.build(candidates)
           DEBUG && I.end('Build CSS')
 
           if (args['--map']) {

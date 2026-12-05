@@ -382,10 +382,6 @@ class Root {
   // The lazily-initialized Tailwind scanner.
   private scanner?: Scanner
 
-  // List of all candidates that were being returned by the root scanner during
-  // the lifetime of the root.
-  private candidates: Set<string> = new Set<string>()
-
   // List of all build dependencies (e.g. imported  stylesheets or plugins) and
   // their last modification timestamp. If no mtime can be found, we need to
   // assume the file has always changed.
@@ -512,19 +508,22 @@ class Root {
       return false
     }
 
+    // The complete candidate set returned by the latest scan.
+    let candidates: string[] = []
+
     if (this.compiler.features & Features.Utilities) {
       // This should not be here, but right now the Vite plugin is setup where we
       // setup a new scanner and compiler every time we request the CSS file
       // (regardless whether it actually changed or not).
       DEBUG && I.start('Scan for candidates')
-      let candidates = sourcesKey ? scannedCandidates?.get(sourcesKey) : undefined
-      if (!candidates) {
-        candidates = this.scanner.scan()
-        if (sourcesKey) scannedCandidates?.set(sourcesKey, candidates)
+      let scanned = sourcesKey
+        ? scannedCandidates?.get(sourcesKey)
+        : undefined
+      if (!scanned) {
+        scanned = this.scanner.scan()
+        if (sourcesKey) scannedCandidates?.set(sourcesKey, scanned)
       }
-      for (let candidate of candidates) {
-        this.candidates.add(candidate)
-      }
+      candidates = scanned
       DEBUG && I.end('Scan for candidates')
     }
 
@@ -573,7 +572,10 @@ class Root {
     }
 
     DEBUG && I.start('Build CSS')
-    let code = this.compiler.build([...this.candidates])
+    // The scan returns the complete set of candidates currently in the
+    // sources. Pass it as the full set so classes removed from the page are
+    // dropped by the incremental build instead of accumulating forever.
+    let code = this.compiler.build(candidates)
     DEBUG && I.end('Build CSS')
 
     DEBUG && I.start('Build Source Map')

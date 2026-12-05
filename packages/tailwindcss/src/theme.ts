@@ -216,6 +216,21 @@ export class Theme {
     return !isUsed
   }
 
+  // Release the USED marker that candidate reference counting set for a
+  // variable. The build layer reconciles the reference counts of the current
+  // candidate set on every build, so a variable whose last candidate
+  // reference disappeared is pruned from `@theme` again. Usage coming from the
+  // static stylesheet is re-registered while `optimizeAst` runs, which happens
+  // after this reconciliation.
+  unmarkUsedVariable(themeKey: string): boolean {
+    let key = unescape(this.#unprefixKey(themeKey))
+    let value = this.values.get(key)
+    if (!value) return false
+    if (!(value.options & ThemeOptions.USED)) return false
+    value.options &= ~ThemeOptions.USED
+    return true
+  }
+
   resolve(
     candidateValue: string | null,
     themeKeys: ThemeKey[],

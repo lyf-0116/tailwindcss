@@ -3,6 +3,7 @@ import { atRule, CACHEABLE, decl, HOISTABLE_AT_RULES, optimizeAst, rule, type As
 import type { Candidate, Variant } from './candidate'
 import { CompileAstFlags, type DesignSystem } from './design-system'
 import { compare } from './utils/compare'
+import { extractUsedVariables } from './utils/variables'
 import { walk } from './walk'
 
 // An incremental version of the utilities part of `build()`.
@@ -28,6 +29,16 @@ import { walk } from './walk'
 // The output is identical to the output of the non-incremental build. When we
 // find something we can't handle, `build()` returns `null` and the caller falls
 // back to the non-incremental build.
+//
+// `build()` receives the complete current candidate set (a fresh scanner
+// result), not just the candidates that are new. It diffs that set against the
+// sorted table, removes the entries of candidates that disappeared, and
+// recomputes the theme-variable reference counts of the remaining candidates
+// on every build. This matters for remove-and-readd sequences: the node cache
+// is keyed by object identity, so a candidate that comes back reuses the same
+// nodes and the registration side effects of flattening do not run again; the
+// reference-count reconciliation re-registers its variables instead, so their
+// `@theme` tokens are not pruned while the class is absent.
 
 interface SortInfo {
   node: AstNode
@@ -74,6 +85,17 @@ export function createIncrementalBuild(
   let variantOrder: Map<Variant, number> | null = null
   let cache = new WeakMap<AstNode, CachedUtility>()
   let previous: AstNode[] | null = null
+
+  // The signature of the candidate set of the last build. The build receives
+  // the complete current candidate set (a fresh scanner result), so an
+  // unchanged signature means the memoized output is still valid.
+  let lastSignature: string | null = null
+
+  // Reference counts of theme variables referenced by the candidates in the
+  // sorted table, recomputed from the cached nodes on every build. This
+  // ledger only lives here: the node cache is keyed by node object identity
+  // and does not know the candidate raw names.
+  let usageCounts = new Map<string, number>()
 
   function variantBits(candidate: Candidate) {
     let bits = 0n
@@ -181,11 +203,36 @@ export function createIncrementalBuild(
     return [copy]
   }
 
-  return function build(candidates: Iterable<string>, force: boolean): AstNode[] | null {
-    // Compile the new candidates
+  return function build(candidates: Iterable<string>): AstNode[] | null {
+    // `candidates` is the complete set of raw candidate strings currently
+    // present in the sources (the scanner's result), not just the candidates
+    // that are new since the previous build.
+    let incoming = Array.from(new Set(candidates))
+    let signature = incoming.slice().sort().join('\0')
+
+    // The candidate set did not change: the memoized output is still valid.
+    if (signature === lastSignature && previous !== null) return previous
+
+    let incomingSet = new Set(incoming)
+
+    // Remove the sorted entries of candidates that are no longer in the set.
+    // Their cached nodes stay in the WeakMap (the nodes are immutable and
+    // shared), but they are no longer stitched into the output and the theme
+    // variables they referenced are released below.
+    if (sorted.length > 0) {
+      let kept = sorted.filter((info) => incomingSet.has(info.raw))
+      if (kept.length !== sorted.length) sorted = kept
+    }
+
+    // Compile candidates that are not part of the sorted table yet. This also
+    // covers a candidate that was removed in an earlier build and is used
+    // again: `compileAstNodes` and the node cache return the same node
+    // objects, so the registration side effects of flattening do not run
+    // again. The usage reconciliation below recomputes the references instead.
+    let activeRaws = new Set(sorted.map((info) => info.raw))
     let added: Omit<SortInfo, 'variants'>[] = []
-    for (let raw of candidates) {
-      if (designSystem.invalidCandidates.has(raw)) continue
+    for (let raw of incoming) {
+      if (activeRaws.has(raw) || designSystem.invalidCandidates.has(raw)) continue
 
       let found = false
       for (let candidate of designSystem.parseCandidate(raw)) {
@@ -218,8 +265,6 @@ export function createIncrementalBuild(
       for (let info of sorted) info.variants = variantBits(info.candidate)
     }
 
-    if (added.length === 0 && !force && previous !== null) return previous
-
     // Sort the new candidates, and merge them into the sorted candidates
     let infos: SortInfo[] = added.map((info) => ({
       ...info,
@@ -239,6 +284,35 @@ export function createIncrementalBuild(
       while (j < infos.length) merged[k++] = infos[j++]
       sorted = merged
     }
+
+    // Recompute the theme-variable reference counts of the current candidate
+    // set and reconcile the USED markers in the theme. This runs on every
+    // build, including ones where every utility node is a cache hit: the node
+    // cache is keyed by object identity and has no candidate names, so the
+    // `trackUsedVariables` side effects performed while flattening a utility do
+    // not re-run for a candidate that was removed and then added back.
+    let nextUsageCounts = new Map<string, number>()
+    for (let info of sorted) {
+      collectVariableReferences(info.node, nextUsageCounts)
+    }
+
+    // Raw candidates that are CSS variables themselves (e.g. variables used in
+    // inline styles) reference the theme variable with the same name.
+    for (let raw of incoming) {
+      if (raw[0] === '-' && raw[1] === '-') {
+        nextUsageCounts.set(raw, (nextUsageCounts.get(raw) ?? 0) + 1)
+      }
+    }
+
+    for (let variable of nextUsageCounts.keys()) {
+      designSystem.theme.markUsedVariable(variable)
+    }
+    for (let variable of usageCounts.keys()) {
+      if (!nextUsageCounts.has(variable)) {
+        designSystem.theme.unmarkUsedVariable(variable)
+      }
+    }
+    usageCounts = nextUsageCounts
 
     // Stitch the flattened utilities together
     let utilities: AstNode[] = []
@@ -261,6 +335,7 @@ export function createIncrementalBuild(
     if (utilities.length === 0) {
       utilitiesNode.nodes = sorted.map((info) => info.node)
       previous = optimizeAst(ast, designSystem, polyfills)
+      lastSignature = signature
       return previous
     }
 
@@ -291,8 +366,23 @@ export function createIncrementalBuild(
     for (let nodes of merged) dedupeDeclarations(nodes)
 
     previous = result
+    lastSignature = signature
     return result
   }
+}
+
+// Count the `var(…)` references in the declarations of a compiled utility
+// tree. The counts are the candidate-layer reference counts used to release
+// theme variables when candidates are removed.
+function collectVariableReferences(node: AstNode, counts: Map<string, number>) {
+  walk([node], (child) => {
+    if (child.kind !== 'declaration' || child.value == null) return
+    if (!child.value.includes('var(')) return
+
+    for (let variable of extractUsedVariables(child.value)) {
+      counts.set(variable, (counts.get(variable) ?? 0) + 1)
+    }
+  })
 }
 
 // Merge `node` into the end of `list`, the same way `handleNesting` merges
